@@ -9,10 +9,13 @@ from experiment_support import (SERVICES, SERVICE_MAX_ACTUAL, INITIAL_ACTUAL,
                                 AVERAGE_WEIGHTS, validate_extra,
                                 validate_unbounded_extra, cap_hpa_demand)
 
-STATIC_METHODS = ('propsla', 'average', 'budgeted_cpu_hpa', 'pema', 'react', 'react_wo_AC', 'AC_with_average', 'AC_with_propsla')
+STATIC_METHODS = (
+    'propsla', 'average', 'capped_cpu_hpa', 'uncapped_cpu_hpa', 'pema',
+    'react', 'react_wo_AC', 'AC_with_average', 'AC_with_propsla',
+)
 DYNAMIC_METHODS = (
     "average",
-    "budgeted_cpu_hpa",
+    "capped_cpu_hpa",
     "propsla",
     "pema",
     "react",
@@ -22,7 +25,7 @@ DYNAMIC_METHODS = (
     "gca_propsla",
 )
 
-class BudgetedCPUHPA:
+class CappedCPUHPA:
     """CPU-ratio baseline, NOT a native Kubernetes HPA controller.
 
     One service aggregates its cloud+edge Ready Pod CPU/request ratios.
@@ -54,9 +57,9 @@ class BudgetedCPUHPA:
         extra = cap_hpa_demand(stabilized, self.cfg.extra_budget)
         return extra, {'cpu_utilization_cpu_request_fraction': utilization,
                        'raw_actual_demand': raw, 'stabilized_actual_demand': stabilized,
-                       'budgeted_extra': extra, 'controller': 'budgeted_cpu_hpa_edge_first'}
+                       'budgeted_extra': extra, 'controller': 'capped_cpu_hpa_edge_first'}
 
-class UnboundedCPUHPA(BudgetedCPUHPA):
+class UnboundedCPUHPA(CappedCPUHPA):
     """The same service-level CPU HPA, with only the global budget removed."""
     def decide(self, actual, utilization, now):
         raw, stabilized = self._recommend(actual, utilization, now)
@@ -84,7 +87,8 @@ class StaticMethod:
         validate_react_config(self.config)
         self.pid_state, self.last_blocking = {}, None
         self.previous_total = sum(INITIAL_ACTUAL.values())
-        self.hpa = BudgetedCPUHPA(cfg)
+        hpa_class = UnboundedCPUHPA if name == 'uncapped_cpu_hpa' else CappedCPUHPA
+        self.hpa = hpa_class(cfg)
         self.pema = PEMAController(SERVICES, INITIAL_ACTUAL, dynamic=False)
 
     def decide(self, q, av, tail, actual, cpu, now, pema_ratio=None):
@@ -96,7 +100,9 @@ class StaticMethod:
             extra = algorithm.prop_schedule_sla2(q, av, tail, self.weight, budget)
         elif self.name == 'average':
             extra = algorithm.average_static_allocation(AVERAGE_WEIGHTS, budget)
-        elif self.name == 'budgeted_cpu_hpa':
+        elif self.name == 'uncapped_cpu_hpa':
+            return self.hpa.decide(actual, cpu, now)
+        elif self.name == 'capped_cpu_hpa':
             extra, diagnostics = self.hpa.decide(actual, cpu, now)
         elif self.name == 'pema':
             if pema_ratio is None:
@@ -134,7 +140,7 @@ class DynamicMethod:
         self.last_blocking = None
         self.last_rate = None
         self.previous_total = sum(INITIAL_ACTUAL.values())
-        self.hpa = BudgetedCPUHPA(cfg)
+        self.hpa = CappedCPUHPA(cfg)
         self.uncapped_cpu_hpa = UnboundedCPUHPA(cfg)
         self.pema = PEMAController(SERVICES, INITIAL_ACTUAL, dynamic=True)
 
@@ -155,7 +161,7 @@ class DynamicMethod:
             )
         elif self.name == "average":
             extra = algorithm.average_static_allocation(AVERAGE_WEIGHTS, budget)
-        elif self.name == "budgeted_cpu_hpa":
+        elif self.name == "capped_cpu_hpa":
             extra, hpa_diagnostics = self.hpa.decide(actual, cpu, now)
             diagnostics.update(hpa_diagnostics)
         elif self.name == "pema":

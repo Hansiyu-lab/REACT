@@ -13,6 +13,7 @@ This repository contains a prototyped version of REACT described in our paper "R
 - scikit-fuzzy == 0.5.0
 - scipy == 1.13.1
 - networkx == 3.2.1
+- kubernetes==18.20.0
 
 ```bash
 pip3 install -r requirements.txt

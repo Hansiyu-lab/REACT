@@ -1,0 +1,101 @@
+## Setup Kubernetes Cluster
+
+This document outlines a generic kubeadm-based Kubernetes installation on Ubuntu/Debian. Select compatible Kubernetes, container runtime and network-plugin versions for your environment. The Kubernetes commands below use v1.32.5 as an example.
+
+### Install Docker
+
+- Update the package list: `sudo apt update`.
+- Install Docker from the distribution repository: `sudo apt install docker.io`. The installed version depends on the repository. To install a specific Docker Engine version, follow the [official Docker installation guide](https://docs.docker.com/engine/install/ubuntu/).
+- Check the installation and version: `docker --version`.
+- Repeat the process on each machine that will act as a Kubernetes node.
+
+### Start and Enable Docker
+
+- Set Docker to launch at boot: `sudo systemctl enable docker`.
+- Verify Docker is running: `sudo systemctl status docker`.
+- Start Docker if necessary: `sudo systemctl start docker`.
+- Repeat the process on every node.
+- For Kubernetes v1.24 and later, using Docker Engine also requires [cri-dockerd](https://github.com/Mirantis/cri-dockerd). Install and start the adapter on each node following its documentation. A different CRI-compatible runtime, such as containerd, can also be used; adapt the runtime installation and socket accordingly.
+- Keep the runtime and kubelet cgroup drivers consistent. Configure the required kernel modules and network settings using the [Kubernetes container runtime guide](https://kubernetes.io/docs/setup/production-environment/container-runtimes/).
+
+### Install Kubernetes
+
+Follow the [official kubeadm installation guide](https://kubernetes.io/docs/setup/production-environment/tools/kubeadm/install-kubeadm/). The package repository is specific to the selected Kubernetes minor version. The following example selects v1.32 and pins v1.32.5; change both variables if choosing a different version.
+
+```bash
+KUBERNETES_MINOR=v1.32
+KUBERNETES_PACKAGE_VERSION=1.32.5-1.1
+
+sudo apt-get update
+sudo apt-get install -y apt-transport-https ca-certificates curl gpg
+sudo mkdir -p -m 755 /etc/apt/keyrings
+curl -fsSL "https://pkgs.k8s.io/core:/stable:/${KUBERNETES_MINOR}/deb/Release.key" \
+  | sudo gpg --dearmor -o /etc/apt/keyrings/kubernetes-apt-keyring.gpg
+echo "deb [signed-by=/etc/apt/keyrings/kubernetes-apt-keyring.gpg] https://pkgs.k8s.io/core:/stable:/${KUBERNETES_MINOR}/deb/ /" \
+  | sudo tee /etc/apt/sources.list.d/kubernetes.list
+sudo apt-get update
+apt-cache madison kubeadm
+sudo apt-get install -y \
+  kubeadm="${KUBERNETES_PACKAGE_VERSION}" \
+  kubelet="${KUBERNETES_PACKAGE_VERSION}" \
+  kubectl="${KUBERNETES_PACKAGE_VERSION}"
+sudo apt-mark hold kubeadm kubelet kubectl
+kubeadm version
+```
+
+Confirm the selected package version is available before installing. Repeat on every node and keep the Kubernetes tool versions consistent for a new cluster.
+
+### Deploy Kubernetes
+
+- [**ALL**] Disable swap: `sudo swapoff -a`. Adjust persistent swap settings if needed so swap remains disabled after reboot.
+- [**ALL**] Assign a unique hostname: `sudo hostnamectl set-hostname your_hostname`.
+- [**ALL**] Ensure the nodes can reach one another and allow the [required Kubernetes ports](https://kubernetes.io/docs/reference/networking/ports-and-protocols/).
+- [**MASTER**] Initialize the control plane. Replace `YOUR_POD_CIDR` with a network range compatible with the CNI configuration, and use the selected Kubernetes version:
+
+    ```bash
+    sudo kubeadm init \
+      --kubernetes-version=v1.32.5 \
+      --pod-network-cidr="YOUR_POD_CIDR" \
+      --cri-socket=unix:///var/run/cri-dockerd.sock
+    ```
+
+    The socket above is for Docker with cri-dockerd. Check the actual socket configured by your runtime and change it if necessary. Save the complete `kubeadm join` command printed by initialization.
+
+- [**MASTER**] Configure kubectl access for the current user:
+
+    ```bash
+    mkdir -p "$HOME/.kube"
+    sudo cp -i /etc/kubernetes/admin.conf "$HOME/.kube/config"
+    sudo chown "$(id -u):$(id -g)" "$HOME/.kube/config"
+    ```
+
+- [**MASTER**] Deploy a Pod network. Flannel is one option; follow its [official installation instructions](https://github.com/flannel-io/flannel#deploying-flannel-manually) and select a release compatible with your Kubernetes version. The upstream installation command is:
+
+    ```bash
+    kubectl apply -f https://github.com/flannel-io/flannel/releases/latest/download/kube-flannel.yml
+    kubectl get pods --all-namespaces
+    ```
+
+    Flannel's default Pod network is `10.244.0.0/16`. If you select another range, download and adjust the manifest before applying it, using the same range in `kubeadm init`. Verify the required CNI binaries, IPv4 forwarding and bridge settings described in the Flannel instructions. Use `kubectl` as the user whose kubeconfig was configured above, without `sudo`.
+
+- [**WORKER**] Run the complete `kubeadm join` command generated by your control plane, using `sudo`. Use the real endpoint, token and certificate hash; do not copy illustrative credentials. Specify the worker runtime's `--cri-socket` if necessary.
+- [**MASTER**] If the join token expires, generate a fresh command: `sudo kubeadm token create --print-join-command`.
+- [**MASTER**] Check that all nodes have joined: `kubectl get nodes`. The names, ages and versions below are illustrative:
+
+```text
+NAME         STATUS   ROLES           AGE   VERSION
+dvorak       Ready    control-plane   22m   v1.32.5
+dvorak-2-1   Ready    <none>          18m   v1.32.5
+dvorak-2-2   Ready    <none>          16m   v1.32.5
+dvorak-2-3   Ready    <none>          16m   v1.32.5
+dvorak-2-4   Ready    <none>          15m   v1.32.5
+```
+
+Before deploying applications, confirm that the nodes are Ready, the network components are running and cross-node Pod communication works.
+
+[Optional] To access the cluster from another computer, obtain an authorized kubeconfig from the cluster administrator. For example, if authorized to copy the control-plane administrator configuration:
+
+```bash
+scp 'root@<control-plane-host>:/etc/kubernetes/admin.conf' ./admin.conf
+kubectl --kubeconfig ./admin.conf get nodes
+```

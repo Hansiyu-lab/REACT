@@ -39,6 +39,23 @@ Jaeger is an open-source distributed tracing system used to collect and analyze 
 
 Deploy the HotelReservation microservice application from [DeathStarBench](https://github.com/delimitrou/DeathStarBench) on your Kubernetes cluster before running the REACT experiments.
 
+### 7. Configure the Cloud-edge Network Delay
+
+The main experiments use a 20 ms one-way delay between cloud and edge nodes, which adds approximately 40 ms to a symmetric round trip. In the test cluster, use Linux traffic control with NetEm to apply the delay to cloud-to-edge and edge-to-cloud traffic. Keep traffic within each domain out of the delayed class.
+
+For example, with an existing traffic class that matches only cross-domain traffic, attach NetEm to that class on the relevant egress interface in each direction. Set `EGRESS_IF` and `CROSS_DOMAIN_CLASS` for your cluster's container network before running these commands. See [the NetEm manual](https://man7.org/linux/man-pages/man8/tc-netem.8.html) for a traffic-classification example.
+
+```bash
+sudo tc qdisc add dev "$EGRESS_IF" parent "$CROSS_DOMAIN_CLASS" netem delay 20ms
+sudo tc -s qdisc show dev "$EGRESS_IF"
+```
+
+Verify the delay from test Pods. The cross-domain RTT should increase by approximately 40 ms over the unshaped baseline, and the same-domain RTT should remain close to its baseline. Set the same **one-way** value on the experiment runner so REACT uses the correct RTT for its control-side latency adjustment. This setting defaults to 20 ms. Apply the network shaping separately.
+
+```bash
+export REACT_NETWORK_DELAY_MS=20
+```
+
 ## Modules in REACT
 
 - [Algorithms](algorithm.py): Main algorithm of REACT. We also implement the QueueFlower baseline and fixed-weight resource allocation in this script.
@@ -54,7 +71,8 @@ Deploy the HotelReservation microservice application from [DeathStarBench](https
 - [Utils](utils.py) Helper functions for calculating intermediate results through the pipeline of REACT.
 - [CASC Helpers](pid_v3_allocation.py): We provide input validation, stateful PID updates, and integer Pod allocation for CASC.
 - [Controllers](ctrl/): Controller implementations and supporting utilities. REACT uses the PID controller in this package.
-
+- [HotelReservation Seed Snapshot](input/snapshots/hotel_v5_seed/): Contains the manifest and six MongoDB archives used to restore the same initial application state before each run.
+  
 ## Experiments
 
 Adjust the service endpoints, cluster settings and input configurations to match your deployment. Model parameters are in `react_config.py`; experiment settings are in `main.py`. The default endpoints use `localhost`, so application and Jaeger access must be available on the runner host.
@@ -68,3 +86,32 @@ python main.py react -d    # Non-stationary workload
 
 Use `python main.py --help` to select other methods. Results are saved under `output_performance_data/`.
 
+### Prepare and Validate the Test Environment
+
+Run the experiments from a Linux host with Python 3.9, `kubectl` and the wrk2 executable available as `wrk` on `PATH`. Point `KUBECONFIG` to your cluster configuration when it differs from `~/.kube/config`. Ensure that the HotelReservation and Jaeger endpoints are reachable from the runner and that the Kubernetes resource metrics API is available.
+
+From the repository root, select and validate the bundled snapshot, then run the read-only environment checks:
+
+```bash
+export REACT_HOTEL_SNAPSHOT_ROOT="$PWD/input/snapshots/hotel_v5_seed"
+python experiment_state.py validate
+python main.py react --check-static
+python main.py react -d --check-dynamic
+```
+
+The snapshot validation checks the manifest and archive checksums. The two preflight commands check the deployment and required inputs before any workload starts. Once the checks pass, use the stationary or non-stationary command above. A full run restores the snapshot and clears the application caches, so run it against a dedicated HotelReservation test deployment.
+
+### Select a Method and Workload
+
+Replace `react` in the example command with the method name for the comparison you want to run.
+
+| Method | CLI argument | Supported workload in this runner |
+| --- | --- | --- |
+| REACT | `react` | Stationary and non-stationary |
+| WSA | `average` | Stationary and non-stationary |
+| QueueFlower | `propsla` | Stationary and non-stationary |
+| PEMA (replica-based adaptation) | `pema` | Stationary and non-stationary |
+| HPA with the application-wide 32-Pod cap | `budgeted_cpu_hpa` | Stationary and non-stationary |
+| HPA without the application-wide 32-Pod cap | `uncapped_cpu_hpa` | Non-stationary |
+
+The stationary entry point defaults to 800 requests per second. Use `-R` (or `--rate`) followed by a positive integer to select a different rate. For example, `python main.py react -R 400` runs at 400 RPS. Add `--check-static` to check that configuration without starting the workload. The non-stationary entry point reads the request-rate sequence from [`input/pattern_4.csv`](input/pattern_4.csv). The default request mix is 35% search, 20% recommendation, 30% reservation, and 15% login. See [`input/resources.json`](input/resources.json) for resource settings and [`input/sla/`](input/sla/) for the SLA thresholds. To compare methods, keep the workload, snapshot, and delay settings consistent across runs and retain each run's outputs and recorded configuration under `output_performance_data/`.

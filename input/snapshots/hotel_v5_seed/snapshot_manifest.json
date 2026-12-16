@@ -1,0 +1,56 @@
+{
+  "snapshot_version": "hotel-v5-seed-1",
+  "created_at": "2026-10-27T07:00:35.279457+00:00",
+  "capture_confirmation": "I_HAVE_VERIFIED_CLEAN_DATABASES",
+  "databases": {
+    "geo": {
+      "database": "geo-db",
+      "archive": "geo.archive.gz",
+      "sha256": "54485ddf098815656a8379c11078a770271092ab0d618707d9d6b3411ee67d84",
+      "collections": {
+        "geo": 80
+      }
+    },
+    "profile": {
+      "database": "profile-db",
+      "archive": "profile.archive.gz",
+      "sha256": "1f3684fd19138a5dd814f7ee09602d2ba65a94ee47cf5536218e5d31197efe46",
+      "collections": {
+        "hotels": 80
+      }
+    },
+    "rate": {
+      "database": "rate-db",
+      "archive": "rate.archive.gz",
+      "sha256": "65542f0b81e02ee7a905a94aeecdc73868ce7d07e721972c7891377535c27bcb",
+      "collections": {
+        "inventory": 27
+      }
+    },
+    "recommendation": {
+      "database": "recommendation-db",
+      "archive": "recommendation.archive.gz",
+      "sha256": "2dc8ad5b1f1574354aaeb370da1ed64758e265d26009210a1569c918b4ca04aa",
+      "collections": {
+        "recommendation": 80
+      }
+    },
+    "reservation": {
+      "database": "reservation-db",
+      "archive": "reservation.archive.gz",
+      "sha256": "aec1c5363a120cf4f9e04e2b6423dd4eedeb30e16a12e2564391be526d4e67e7",
+      "collections": {
+        "number": 80,
+        "reservation": 1
+      }
+    },
+    "user": {
+      "database": "user-db",
+      "archive": "user.archive.gz",
+      "sha256": "a1e980c04c36cbaa4f2d7cf2f93ecb7ae6b8ca7a040fa155d5eab6976d6faa24",
+      "collections": {
+        "user": 501
+      }
+    }
+  }
+}

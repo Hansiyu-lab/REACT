@@ -159,9 +159,9 @@ def parse_args(argv=None):
     methods = tuple(dict.fromkeys(STATIC_METHODS + DYNAMIC_METHODS))
     parser.add_argument('test_name', choices=methods, help='Autoscaling method to evaluate.')
     parser.add_argument('-d', '--d', action='store_true',
-                        help='Run the 25-stage dynamic QPS sequence; otherwise run static 800 QPS.')
-    parser.add_argument('--rate', type=int, default=None,
-                        help='Static protocol QPS: 800. Omit for dynamic experiments.')
+                        help='Run the 25-stage dynamic QPS sequence; otherwise run a static workload.')
+    parser.add_argument('-R', '--rate', type=int, default=None,
+                        help='Stationary workload requests per second (default: 800).')
     parser.add_argument('--pod', type=int, default=None,
                         help='Legacy compatibility: static accepts 3; omit to use the common initial allocation.')
     parser.add_argument('--workload-profile', choices=('default',), default='default',
@@ -178,9 +178,11 @@ def parse_args(argv=None):
     except ValueError as exc:
         parser.error(str(exc))
     if args.d and (args.rate is not None or args.pod is not None):
-        parser.error('Dynamic experiments read input/pattern_4.csv; omit --rate and --pod')
-    if not args.d and (args.rate not in (None, 800) or args.pod not in (None, 3)):
-        parser.error('The static protocol uses 800 QPS and the common 32-Pod initial allocation')
+        parser.error('Dynamic experiments read input/pattern_4.csv; omit -R/--rate and --pod')
+    if args.rate is not None and args.rate <= 0:
+        parser.error('-R/--rate must be a positive integer')
+    if not args.d and args.pod not in (None, 3):
+        parser.error('The static protocol uses the common 32-Pod initial allocation; omit --pod')
     return args
 
 
@@ -192,7 +194,9 @@ def build_config(args, config=None):
             max_pods=config['max_total_pods'], stage_seconds=config['control_period'],
             evaluation_start_seconds=config['control_period'] - DynamicConfig.evaluation_seconds)
     # Static defaults: 800 QPS, 14 epochs, 60s warmup, fixed 180s epochs.
-    return StaticConfig(max_pods=config['max_total_pods'], epoch_seconds=config['control_period'])
+    return StaticConfig(
+        max_pods=config['max_total_pods'], epoch_seconds=config['control_period'],
+        rate=StaticConfig.rate if args.rate is None else args.rate)
 
 
 def main(argv=None):
@@ -216,6 +220,24 @@ def validate_gca_deployment(target, diagnostics):
         raise RuntimeError('Deployment target differs from the GCA total capacity')
 
 
+def restore_uncapped_hpa_allocation(cluster, cfg, recorder):
+    try:
+        restored = cluster.apply_unbounded_extra(
+            {service: INITIAL_ACTUAL[service] - 1 for service in SERVICES},
+            time.monotonic() + cfg.init_timeout,
+        )
+        recorder.update_summary(
+            uncapped_cpu_hpa_post_run_restore="completed",
+            post_run_initial_allocation=restored,
+        )
+    except Exception as cleanup_exc:
+        logging.exception("Unbounded HPA initial allocation restore failed")
+        recorder.update_summary(
+            uncapped_cpu_hpa_post_run_restore="failed",
+            uncapped_cpu_hpa_post_run_restore_error=repr(cleanup_exc),
+        )
+
+
 def run_static(args, root, weights, cfg, *, config=None):
     config = get_react_config('stationary') if config is None else config
     root = Path(root).resolve()
@@ -223,8 +245,10 @@ def run_static(args, root, weights, cfg, *, config=None):
     profile = workload_profile(profile_name)
     workload_script = root / profile['script']
     network_delay_ms = configured_network_delay_ms()
-    if args.rate not in (None, cfg.rate) or args.pod not in (None, 3):
-        raise ValueError('Unified static protocol requires 800 QPS and 24 extra + 8 baseline Pods; omit --pod')
+    if type(cfg.rate) is not int or cfg.rate <= 0 or args.rate not in (None, cfg.rate):
+        raise ValueError('Static rate must be a positive integer matching -R/--rate')
+    if args.pod not in (None, 3):
+        raise ValueError('Unified static protocol uses 24 extra + 8 baseline Pods; omit --pod')
     resources = json.loads((root/'input/resources.json').read_text())
     cluster = StaticCluster()
     report = cluster.preflight(
@@ -242,6 +266,8 @@ def run_static(args, root, weights, cfg, *, config=None):
     report['ok'] = not report['errors']
     if args.check_static:
         print(json.dumps({'config': cfg.manifest(), 'react_config': config,
+                          'method': args.test_name,
+                          'global_pod_cap': None if args.test_name == 'uncapped_cpu_hpa' else cfg.max_pods,
                           'workload_profile': profile_name,
                           'workload_script': profile['script'],
                           'request_mix': profile['request_mix'],
@@ -271,9 +297,12 @@ def execute_static(args, root, weights, cfg, cluster, report, state_manager,
         raise ValueError('REACT_RUN_PREFIX must be a plain directory-name prefix')
     folder = (root/'output_performance_data'/('%dms' % network_delay_ms)/
               profile['output_directory']/'静态负载'/args.test_name/
-              (run_prefix+'800QPS_'+stamp))
+              (f'{run_prefix}{cfg.rate}QPS_{stamp}'))
     folder.mkdir(parents=True, exist_ok=False)
     recorder = AggregateResults(folder, stamp)
+    uncapped_cpu_hpa = args.test_name == 'uncapped_cpu_hpa'
+    plan_allocation = deployment_plan_unbounded if uncapped_cpu_hpa else deployment_plan
+    apply_allocation = cluster.apply_unbounded_extra if uncapped_cpu_hpa else cluster.apply_extra
     source_files = list(root.glob('*.py')) + list((root/'ctrl').glob('*.py')) + [workload_script]
     input_files = [p for p in (root/'input').rglob('*') if p.is_file()]
     hashes = {str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest() for p in source_files+input_files}
@@ -295,7 +324,13 @@ def execute_static(args, root, weights, cfg, cluster, report, state_manager,
         'network_delay_one_way_ms': network_delay_ms,
         'weights': weights, 'source_and_input_sha256': hashes, 'initial_actual': INITIAL_ACTUAL,
         'edge_limits': EDGE_LIMITS, 'average_weights': AVERAGE_WEIGHTS,
-        'hpa_definition': 'CPU ratio baseline with global budget and edge-first placement; not native HPA',
+        'global_pod_cap': None if uncapped_cpu_hpa else cfg.max_pods,
+        'hpa_definition': (
+            'The same CPU-ratio controller as capped_cpu_hpa, with only the global '
+            'Pod cap removed. Per-service limits and edge-first placement still apply.'
+            if uncapped_cpu_hpa else
+            'CPU ratio baseline with global budget and edge-first placement; not native HPA'
+        ),
         'pema_definition': {
             'parameters': PEMAConfig().manifest(),
             'resource_adaptation': ('Original continuous per-service CPU reduction is mapped to '
@@ -325,7 +360,11 @@ def execute_static(args, root, weights, cfg, cluster, report, state_manager,
             'occurs between epochs.'),
         'state_protocol': STATE_PROTOCOL,
         'state_snapshot_preflight': report.get('state_snapshot'),
-        'post_run': 'Leave final core allocation for inspection; next run resets common initial allocation.',
+        'post_run': (
+            'Restore the common initial allocation after uncapped HPA.'
+            if uncapped_cpu_hpa else
+            'Leave final core allocation for inspection; next run resets common initial allocation.'
+        ),
         'preflight': {key: report.get(key) for key in ('ok', 'errors', 'checked_at',
             'expected_network_delay_one_way_ms', 'network_note')},
         'created_at': utcnow(), 'completed_epochs': 0}
@@ -375,7 +414,8 @@ def execute_static(args, root, weights, cfg, cluster, report, state_manager,
                     if not cluster.stable(observed):
                         raise RuntimeError('Unstable allocation at measurement start')
                     current_actual = cluster.actual(observed)
-                    if any(v < 1 for v in current_actual.values()) or sum(current_actual.values()) > cfg.max_pods:
+                    if (any(v < 1 for v in current_actual.values()) or
+                            (not uncapped_cpu_hpa and sum(current_actual.values()) > cfg.max_pods)):
                         raise RuntimeError('Observed allocation violates Pod budget/minimum')
                     recorder.record_pods(epoch, observed, current_actual)
                     window_start = start_wall+(epoch_start-start_mono)
@@ -403,7 +443,7 @@ def execute_static(args, root, weights, cfg, cluster, report, state_manager,
                             pema_ratio=pema_ratio)
                         if pema_latency_diagnostics is not None:
                             diagnostics['latency_feedback'] = pema_latency_diagnostics
-                        target, split = deployment_plan(extra)
+                        target, split = plan_allocation(extra)
                         validate_gca_deployment(target, diagnostics)
                         duration_parts['algorithm_decision_seconds'] = time.monotonic()-decision_started
                         decision = {'status': 'planned', 'extra': extra, 'actual': target,
@@ -411,7 +451,7 @@ def execute_static(args, root, weights, cfg, cluster, report, state_manager,
                                     'applies_to': 'next_epoch_not_current_delay'}
                         recorder.record_decision(epoch, decision)
                         scaling_started = time.monotonic()
-                        applied = cluster.apply_extra(extra, epoch_end)
+                        applied = apply_allocation(extra, epoch_end)
                         duration_parts['scaling_and_readiness_seconds'] = time.monotonic()-scaling_started
                         decision.update(status='applied', applied=applied)
                     recorder.record_decision(epoch, decision)
@@ -435,6 +475,8 @@ def execute_static(args, root, weights, cfg, cluster, report, state_manager,
         finally:
             workload.stop_workload()
             sampler.stop()
+            if uncapped_cpu_hpa:
+                restore_uncapped_hpa_allocation(cluster, cfg, recorder)
             final = {'finished_at': utcnow(),
                      'workload_returncode': process.returncode if process else None}
             if process:
@@ -454,7 +496,7 @@ def run_dynamic(args, root, weights, cfg, *, config=None):
         raise ValueError("Unified dynamic protocol supports only " + repr(DYNAMIC_METHODS))
     if args.rate is not None or args.pod is not None:
         raise ValueError(
-            "Unified dynamic protocol reads input/pattern_4.csv and fixes 24 extra + 8 baseline Pods; omit --rate and --pod"
+            "Unified dynamic protocol reads input/pattern_4.csv and fixes 24 extra + 8 baseline Pods; omit -R/--rate and --pod"
         )
     rates = WorkloadGenerator.load_dynamic_pattern(root / "input/pattern_4.csv", cfg.epochs)
     network_delay_ms = configured_network_delay_ms()
@@ -573,7 +615,7 @@ def execute_dynamic(
         "edge_limits": EDGE_LIMITS,
         "average_weights": AVERAGE_WEIGHTS,
         "hpa_definition": (
-            "The same epoch-level, eight-service CPU-ratio HPA as budgeted_cpu_hpa: 60% target, 10% tolerance, 300s downscale recommendation window, one baseline Pod per service and edge-first placement. Only the global 32-Pod projection is removed; each service retains the existing edge limit plus at most 30 cloud Pods."
+            "The same epoch-level, eight-service CPU-ratio HPA as capped_cpu_hpa: 60% target, 10% tolerance, 300s downscale recommendation window, one baseline Pod per service and edge-first placement. Only the global 32-Pod projection is removed; each service retains the existing edge limit plus at most 30 cloud Pods."
             if uncapped_cpu_hpa else
             "CPU ratio baseline with 60% target, global 32-Pod budget and edge-first placement; not independent native HPAs"
         ),
@@ -602,7 +644,7 @@ def execute_dynamic(
                 "REACT with GCA disabled; fixed total capacity from max_total_pods "
                 "and the same stateful CASC, control observations and deployment path as react"
             ),
-            "uncapped_cpu_hpa": "budgeted_cpu_hpa with only the global Pod-budget projection removed",
+            "uncapped_cpu_hpa": "capped_cpu_hpa with only the global Pod-budget projection removed",
             "gca_average": (
                 "Shared REACT GCA with the same RTT-corrected control observations "
                 "as static AC_with_average, plus Average/WSA allocation"
@@ -903,21 +945,7 @@ def execute_dynamic(
             workload.stop_workload()
             sampler.stop()
             if uncapped_cpu_hpa:
-                try:
-                    restored = cluster.apply_unbounded_extra(
-                        {service: INITIAL_ACTUAL[service] - 1 for service in SERVICES},
-                        time.monotonic() + cfg.init_timeout
-                    )
-                    recorder.update_summary(
-                        uncapped_cpu_hpa_post_run_restore="completed",
-                        post_run_initial_allocation=restored,
-                    )
-                except Exception as cleanup_exc:
-                    logging.exception("Unbounded HPA initial allocation restore failed")
-                    recorder.update_summary(
-                        uncapped_cpu_hpa_post_run_restore="failed",
-                        uncapped_cpu_hpa_post_run_restore_error=repr(cleanup_exc),
-                    )
+                restore_uncapped_hpa_allocation(cluster, cfg, recorder)
             elif args.test_name in ("gca_average", "gca_propsla"):
                 try:
                     restored = cluster.apply_extra(

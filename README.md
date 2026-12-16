@@ -111,7 +111,7 @@ Replace `react` in the example command with the method name for the comparison y
 | WSA | `average` | Stationary and non-stationary |
 | QueueFlower | `propsla` | Stationary and non-stationary |
 | PEMA (replica-based adaptation) | `pema` | Stationary and non-stationary |
-| HPA with the application-wide 32-Pod cap | `budgeted_cpu_hpa` | Stationary and non-stationary |
-| HPA without the application-wide 32-Pod cap | `uncapped_cpu_hpa` | Non-stationary |
+| HPA with the application-wide 32-Pod cap | `capped_cpu_hpa` | Stationary and non-stationary |
+| HPA without the application-wide 32-Pod cap | `uncapped_cpu_hpa` | Stationary and non-stationary |
 
 The stationary entry point defaults to 800 requests per second. Use `-R` (or `--rate`) followed by a positive integer to select a different rate. For example, `python main.py react -R 400` runs at 400 RPS. Add `--check-static` to check that configuration without starting the workload. The non-stationary entry point reads the request-rate sequence from [`input/pattern_4.csv`](input/pattern_4.csv). The default request mix is 35% search, 20% recommendation, 30% reservation, and 15% login. See [`input/resources.json`](input/resources.json) for resource settings and [`input/sla/`](input/sla/) for the SLA thresholds. To compare methods, keep the workload, snapshot, and delay settings consistent across runs and retain each run's outputs and recorded configuration under `output_performance_data/`.

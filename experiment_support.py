@@ -36,7 +36,7 @@ AVERAGE_WEIGHTS = dict(zip(SERVICES, (1.2, .1, .4, .3, .4, .3, .1, .2)))
 TASKS = ('HTTP GET /hotels', 'HTTP GET /recommendations', 'HTTP POST /reservation', 'HTTP POST /user')
 API_TIMEOUT = (3, 10)
 RAW_TRACE_BASELINES = frozenset((
-    'average', 'budgeted_cpu_hpa', 'propsla', 'pema', 'uncapped_cpu_hpa',
+    'average', 'capped_cpu_hpa', 'propsla', 'pema', 'uncapped_cpu_hpa',
 ))
 WORKLOAD_PROFILES = {
     "default": {

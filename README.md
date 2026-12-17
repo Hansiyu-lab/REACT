@@ -75,7 +75,9 @@ export REACT_NETWORK_DELAY_MS=20
   
 ## Experiments
 
-Adjust the service endpoints, cluster settings and input configurations to match your deployment. Model parameters are in `react_config.py`; experiment settings are in `main.py`. The default endpoints use `localhost`, so application and Jaeger access must be available on the runner host.
+Adjust the service endpoints, cluster settings and input configurations to match your deployment. Model parameters are in `react_config.py`; experiment settings are in `main.py`. 
+CASC uses a normalized time step for PID updates and allocation mapping (CASC_MODEL_DT=1.0 in our experiments), with parameters calibrated accordingly. The wall-clock epoch duration can be also configured separately to suit the experimental environment.
+The default endpoints use `localhost`, so application and Jaeger access must be available on the runner host.
 
 Run from the project directory:
 
